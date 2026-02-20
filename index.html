@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>First-Person Crokinole</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #2c3e50;
+            color: #ecf0f1;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            overflow: hidden;
+        }
+
+        #game-container {
+            position: relative;
+        }
+
+        canvas {
+            background-color: #d4a373;
+            border-radius: 50%;
+            box-shadow: 0 0 30px rgba(0, 0, 0, 0.5), inset 0 0 50px rgba(139, 69, 19, 0.5);
+            cursor: crosshair;
+        }
+
+        #ui {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            background: rgba(0, 0, 0, 0.7);
+            padding: 15px;
+            border-radius: 8px;
+            pointer-events: none;
+            width: 320px;
+        }
+
+        #power-bar-container {
+            width: 100%;
+            height: 20px;
+            background: #333;
+            border-radius: 10px;
+            margin-top: 10px;
+            overflow: hidden;
+            display: none;
+        }
+
+        #power-bar {
+            width: 0%;
+            height: 100%;
+            background: linear-gradient(90deg, #f1c40f, #e74c3c);
+        }
+
+        h1 {
+            margin: 0 0 10px 0;
+            font-size: 24px;
+        }
+
+        p {
+            margin: 5px 0;
+            font-size: 14px;
+        }
+
+        .score-row {
+            display: flex;
+            justify-content: space-between;
+            margin-bottom: 5px;
+            font-weight: bold;
+        }
+
+        .ai-indicator {
+            color: #e74c3c;
+        }
+
+        .player-indicator {
+            color: #3498db;
+        }
+    </style>
+</head>
+
+<body>
+
+    <div id="game-container">
+        <div id="ui">
+            <h1>Crokinole</h1>
+            <p id="instructions" style="margin-bottom: 15px;">Your Turn: Move mouse to place disc. Click to set.</p>
+            <div class="score-row player-indicator">
+                <span>Player (Light): <span id="score1">0</span> pts</span>
+                <span><span id="discs1">8</span> discs left</span>
+            </div>
+            <div class="score-row ai-indicator">
+                <span>AI (Dark): <span id="score2">0</span> pts</span>
+                <span><span id="discs2">8</span> discs left</span>
+            </div>
+            <div id="power-bar-container">
+                <div id="power-bar"></div>
+            </div>
+        </div>
+        <canvas id="gameCanvas" width="600" height="600"></canvas>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const instructions = document.getElementById('instructions');
+        const score1Display = document.getElementById('score1');
+        const score2Display = document.getElementById('score2');
+        const discs1Display = document.getElementById('discs1');
+        const discs2Display = document.getElementById('discs2');
+        const powerBarContainer = document.getElementById('power-bar-container');
+        const powerBar = document.getElementById('power-bar');
+
+        const CENTER = { x: 300, y: 300 };
+        const BOARD_RADIUS = 280;
+        const SHOOTING_LINE = 240;
+        const INNER_RING = 160;
+        const PEGS_RING = 80;
+        const HOLE_RADIUS = 15;
+        const DISC_RADIUS = 12;
+        const PEG_RADIUS = 4;
+        const FRICTION = 0.985;
+        const MAX_POWER = 25;
+
+        let state = 'placing';
+        let currentPlayer = 1;
+        let scores = { 1: 0, 2: 0 };
+        let discsLeft = { 1: 8, 2: 8 };
+        let power = 0;
+        let powerDirection = 1;
+        let aimAngle = 0;
+
+        let activeDisc = null;
+        let boardDiscs = [];
+        let pegs = [];
+
+        for (let i = 0; i < 8; i++) {
+            let angle = (i * Math.PI) / 4;
+            pegs.push({ x: CENTER.x + Math.cos(angle) * PEGS_RING, y: CENTER.y + Math.sin(angle) * PEGS_RING });
+        }
+
+        let mouseX = 0, mouseY = 0;
+
+        canvas.addEventListener('mousemove', (e) => {
+            if (currentPlayer !== 1 || !activeDisc) return;
+            const rect = canvas.getBoundingClientRect();
+            mouseX = e.clientX - rect.left;
+            mouseY = e.clientY - rect.top;
+
+            if (state === 'placing') {
+                let angle = Math.atan2(mouseY - CENTER.y, mouseX - CENTER.x);
+                if (angle < 0) angle = 0;
+                if (angle > Math.PI) angle = Math.PI; // Bottom half
+                activeDisc.x = CENTER.x + Math.cos(angle) * SHOOTING_LINE;
+                activeDisc.y = CENTER.y + Math.sin(angle) * SHOOTING_LINE;
+            } else if (state === 'aiming') {
+                aimAngle = Math.atan2(mouseY - activeDisc.y, mouseX - activeDisc.x);
+            }
+        });
+
+        canvas.addEventListener('mousedown', () => {
+            if (currentPlayer !== 1 || !activeDisc) return;
+            if (state === 'placing') {
+                state = 'aiming';
+                instructions.innerText = "Step 2: Move mouse to aim. Click and hold to charge power.";
+            } else if (state === 'aiming') {
+                state = 'charging';
+                power = 0;
+                powerBarContainer.style.display = 'block';
+                instructions.innerText = "Step 3: Release click to shoot!";
+            }
+        });
+
+        canvas.addEventListener('mouseup', () => {
+            if (currentPlayer !== 1 || !activeDisc) return;
+            if (state === 'charging') {
+                shootActiveDisc();
+            }
+        });
+
+        function shootActiveDisc() {
+            state = 'sliding';
+            powerBarContainer.style.display = 'none';
+            instructions.innerText = "Wait for discs to stop...";
+            activeDisc.vx = Math.cos(aimAngle) * power;
+            activeDisc.vy = Math.sin(aimAngle) * power;
+            boardDiscs.push(activeDisc);
+            discsLeft[currentPlayer]--;
+            updateUI();
+        }
+
+        function createNewDisc(player) {
+            return {
+                x: CENTER.x,
+                y: CENTER.y + (player === 1 ? SHOOTING_LINE : -SHOOTING_LINE),
+                vx: 0,
+                vy: 0,
+                player: player
+            };
+        }
+
+        function startTurn() {
+            if (discsLeft[1] === 0 && discsLeft[2] === 0) {
+                endGame();
+                return;
+            }
+            if (discsLeft[currentPlayer] === 0) {
+                currentPlayer = currentPlayer === 1 ? 2 : 1;
+            }
+
+            activeDisc = createNewDisc(currentPlayer);
+
+            if (currentPlayer === 1) {
+                state = 'placing';
+                instructions.innerText = "Your Turn: Move mouse to place disc. Click to set.";
+            } else {
+                state = 'ai_turn';
+                instructions.innerText = "AI is thinking...";
+                setTimeout(takeAITurn, 1500);
+            }
+            updateUI();
+        }
+
+        function takeAITurn() {
+            if (state === 'game_over') return;
+
+            // AI Placement (Top half)
+            let angle = -Math.PI + (Math.random() * Math.PI);
+            activeDisc.x = CENTER.x + Math.cos(angle) * SHOOTING_LINE;
+            activeDisc.y = CENTER.y + Math.sin(angle) * SHOOTING_LINE;
+
+            // AI Aiming strategy
+            let targetX = CENTER.x;
+            let targetY = CENTER.y;
+            let playerDiscs = boardDiscs.filter(d => d.player === 1);
+
+            if (playerDiscs.length > 0 && Math.random() > 0.3) {
+                // 70% chance to target a player disc to knock it out
+                let targetIdx = Math.floor(Math.random() * playerDiscs.length);
+                targetX = playerDiscs[targetIdx].x;
+                targetY = playerDiscs[targetIdx].y;
+            } else {
+                // Aim for the center hole
+                targetX += (Math.random() - 0.5) * 30; // some inaccuracy
+                targetY += (Math.random() - 0.5) * 30;
+            }
+
+            aimAngle = Math.atan2(targetY - activeDisc.y, targetX - activeDisc.x);
+            power = 18 + Math.random() * 7;
+
+            shootActiveDisc();
+        }
+
+        function resolveCollisions() {
+            for (let i = 0; i < boardDiscs.length; i++) {
+                for (let j = i + 1; j < boardDiscs.length; j++) {
+                    let d1 = boardDiscs[i];
+                    let d2 = boardDiscs[j];
+                    let dx = d2.x - d1.x;
+                    let dy = d2.y - d1.y;
+                    let dist = Math.hypot(dx, dy);
+
+                    if (dist < DISC_RADIUS * 2) {
+                        let nx = dx / dist;
+                        let ny = dy / dist;
+                        let dvx = d1.vx - d2.vx;
+                        let dvy = d1.vy - d2.vy;
+                        let velAlongNormal = dvx * nx + dvy * ny;
+
+                        if (velAlongNormal > 0) {
+                            let e = 0.75;
+                            let jImpulse = -(1 + e) * velAlongNormal / 2;
+                            let ix = jImpulse * nx;
+                            let iy = jImpulse * ny;
+                            d1.vx += ix; d1.vy += iy;
+                            d2.vx -= ix; d2.vy -= iy;
+                        }
+
+                        let p = DISC_RADIUS * 2 - dist;
+                        let cx = nx * (p * 0.5);
+                        let cy = ny * (p * 0.5);
+                        d1.x -= cx; d1.y -= cy;
+                        d2.x += cx; d2.y += cy;
+                    }
+                }
+
+                pegs.forEach(peg => {
+                    let d = boardDiscs[i];
+                    let dist = Math.hypot(d.x - peg.x, d.y - peg.y);
+                    if (dist < DISC_RADIUS + PEG_RADIUS) {
+                        let nx = (d.x - peg.x) / dist;
+                        let ny = (d.y - peg.y) / dist;
+                        let velAlongNormal = d.vx * nx + d.vy * ny;
+                        if (velAlongNormal < 0) {
+                            let e = 0.8;
+                            let jImpulse = -(1 + e) * velAlongNormal;
+                            d.vx += jImpulse * nx;
+                            d.vy += jImpulse * ny;
+                        }
+                        let p = (DISC_RADIUS + PEG_RADIUS) - dist;
+                        d.x += nx * p;
+                        d.y += ny * p;
+                    }
+                });
+            }
+        }
+
+        function updatePhysics() {
+            if (state === 'charging') {
+                power += 0.5 * powerDirection;
+                if (power > MAX_POWER || power < 0) powerDirection *= -1;
+                powerBar.style.width = (power / MAX_POWER) * 100 + '%';
+            }
+
+            if (state === 'sliding') {
+                let anyMoving = false;
+
+                boardDiscs.forEach(d => {
+                    d.x += d.vx;
+                    d.y += d.vy;
+                    d.vx *= FRICTION;
+                    d.vy *= FRICTION;
+                    if (Math.abs(d.vx) > 0.05 || Math.abs(d.vy) > 0.05) anyMoving = true;
+                    else { d.vx = 0; d.vy = 0; }
+                });
+
+                resolveCollisions();
+
+                for (let i = boardDiscs.length - 1; i >= 0; i--) {
+                    let d = boardDiscs[i];
+                    let distToCenter = Math.hypot(d.x - CENTER.x, d.y - CENTER.y);
+
+                    if (distToCenter < HOLE_RADIUS) {
+                        scores[d.player] += 20;
+                        boardDiscs.splice(i, 1);
+                        updateUI();
+                    } else if (distToCenter > BOARD_RADIUS - DISC_RADIUS) {
+                        boardDiscs.splice(i, 1);
+                    }
+                }
+
+                if (!anyMoving) {
+                    activeDisc = null;
+                    currentPlayer = currentPlayer === 1 ? 2 : 1;
+                    startTurn();
+                }
+            }
+        }
+
+        function endGame() {
+            state = 'game_over';
+            boardDiscs.forEach(d => {
+                let dist = Math.hypot(d.x - CENTER.x, d.y - CENTER.y);
+                let pts = 0;
+                if (dist < PEGS_RING) pts = 15;
+                else if (dist < INNER_RING) pts = 10;
+                else if (dist < SHOOTING_LINE) pts = 5;
+                scores[d.player] += pts;
+            });
+            updateUI();
+            let winner = scores[1] > scores[2] ? "You win!" : (scores[2] > scores[1] ? "AI wins!" : "It's a tie!");
+            instructions.innerHTML = `<strong>Game Over! ${winner}</strong> Refresh to play again.`;
+        }
+
+        function updateUI() {
+            score1Display.innerText = scores[1];
+            score2Display.innerText = scores[2];
+            discs1Display.innerText = discsLeft[1];
+            discs2Display.innerText = discsLeft[2];
+        }
+
+        function drawBoard() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            ctx.strokeStyle = 'rgba(0,0,0,0.3)';
+            ctx.lineWidth = 2;
+            [SHOOTING_LINE, INNER_RING, PEGS_RING].forEach(radius => {
+                ctx.beginPath();
+                ctx.arc(CENTER.x, CENTER.y, radius, 0, Math.PI * 2);
+                ctx.stroke();
+            });
+
+            ctx.beginPath();
+            ctx.arc(CENTER.x, CENTER.y, HOLE_RADIUS, 0, Math.PI * 2);
+            ctx.fillStyle = '#111';
+            ctx.fill();
+
+            ctx.fillStyle = '#222';
+            pegs.forEach(peg => {
+                ctx.beginPath();
+                ctx.arc(peg.x, peg.y, PEG_RADIUS, 0, Math.PI * 2);
+                ctx.fill();
+            });
+        }
+
+        function drawDiscs() {
+            let discsToDraw = [...boardDiscs];
+            if (activeDisc && state !== 'sliding' && state !== 'game_over') discsToDraw.push(activeDisc);
+
+            discsToDraw.forEach(d => {
+                ctx.beginPath();
+                ctx.arc(d.x, d.y, DISC_RADIUS, 0, Math.PI * 2);
+                ctx.fillStyle = d.player === 1 ? '#ecf0f1' : '#2c3e50';
+                ctx.fill();
+                ctx.strokeStyle = d.player === 1 ? '#bdc3c7' : '#1a252f';
+                ctx.lineWidth = 2;
+                ctx.stroke();
+            });
+
+            if (activeDisc && currentPlayer === 1 && (state === 'aiming' || state === 'charging')) {
+                ctx.beginPath();
+                ctx.moveTo(activeDisc.x, activeDisc.y);
+                ctx.lineTo(activeDisc.x + Math.cos(aimAngle) * 50, activeDisc.y + Math.sin(aimAngle) * 50);
+                ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
+                ctx.setLineDash([5, 5]);
+                ctx.stroke();
+                ctx.setLineDash([]);
+            }
+        }
+
+        function gameLoop() {
+            updatePhysics();
+            drawBoard();
+            drawDiscs();
+            requestAnimationFrame(gameLoop);
+        }
+
+        startTurn();
+        gameLoop();
+    </script>
+</body>
+
+</html>
